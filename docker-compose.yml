@@ -1,0 +1,13 @@
+version: "3.8"
+
+services:
+  server-monitor:
+    build: .
+    container_name: server-monitor
+    restart: unless-stopped
+    network_mode: "host"
+    pid: "host"
+    environment:
+      HOST_ROOT_PATH: /host/rootfs
+    volumes:
+      - /:/host/rootfs:ro
