@@ -33,6 +33,8 @@ import getpass
 import grp
 import os
 import pwd
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -42,6 +44,23 @@ from typing import Optional, Sequence
 
 class CommandError(RuntimeError):
     """Исключение, возникающее при ошибке выполнения системной команды."""
+
+
+_SNAP_BIN = "/snap/bin"
+
+
+def _mask_url_credentials(text: str) -> str:
+    return re.sub(r"(https?://)([^@]+)@", r"\1***@", text)
+
+
+def _strip_url_credentials(url: str) -> str:
+    return re.sub(r"(https?://)([^@]+)@", r"\1", url)
+
+
+def _ensure_snap_in_path(path: str) -> str:
+    if _SNAP_BIN not in path.split(os.pathsep):
+        return f"{path}{os.pathsep}{_SNAP_BIN}"
+    return path
 
 
 def run_command(
@@ -70,7 +89,7 @@ def run_command(
     Raises:
         CommandError: Если команда завершилась с ошибкой и `check=True`.
     """
-    printable: str = " ".join(command)
+    printable: str = _mask_url_credentials(" ".join(command))
     print(f"\n>>> {printable}")
 
     result = subprocess.run(
@@ -103,7 +122,8 @@ def command_exists(command_name: str) -> bool:
     Returns:
         True, если команда найдена, иначе False.
     """
-    return shutil.which(command_name) is not None
+    path = _ensure_snap_in_path(os.environ.get("PATH", ""))
+    return shutil.which(command_name, path=path) is not None
 
 
 def require_root() -> None:
@@ -269,6 +289,62 @@ def add_user_to_group(username: str, group_name: str) -> None:
     )
 
 
+def fix_docker_socket_group(group_name: str = "docker") -> None:
+    """
+    Меняет группу владельца docker-сокета на указанную.
+
+    Нужно для snap-версии Docker, где сокет по умолчанию создаётся с
+    группой root, из-за чего члены группы `docker` не могут к нему обращаться.
+
+    Args:
+        group_name: Имя группы, которой нужно передать сокет.
+
+    Returns:
+        None
+    """
+    socket_path: Path = Path("/var/run/docker.sock")
+
+    if not socket_path.exists():
+        print(f"Docker-сокет {socket_path} не найден, пропускаю chown.")
+        return
+
+    try:
+        group_info = grp.getgrnam(group_name)
+    except KeyError:
+        print(f"Группа '{group_name}' не найдена, пропускаю chown сокета.")
+        return
+
+    stat_result = socket_path.stat()
+    if stat_result.st_gid == group_info.gr_gid:
+        print(f"Группа сокета {socket_path} уже '{group_name}'.")
+        return
+
+    run_command(["chown", f"root:{group_name}", str(socket_path)])
+    print(f"Группа сокета {socket_path} изменена на '{group_name}'.")
+
+
+def configure_snap_docker_group(group_name: str = "docker") -> None:
+    """
+    Настраивает snap-версию Docker так, чтобы сокет всегда создавался
+    с указанной группой. Действует после перезапуска snap-сервиса.
+
+    Args:
+        group_name: Имя группы для сокета.
+
+    Returns:
+        None
+    """
+    if not command_exists("snap"):
+        return
+
+    result = run_command(["snap", "list", "docker"], check=False, capture_output=True)
+    if result.returncode != 0:
+        return
+
+    run_command(["snap", "set", "docker", f"daemon.group={group_name}"], check=False)
+    run_command(["snap", "restart", "docker"], check=False)
+
+
 def ask_yes_no(prompt: str, default: bool = True) -> bool:
     """
     Запрашивает у пользователя подтверждение в формате yes/no.
@@ -328,6 +404,8 @@ def ensure_docker_installed_interactive(target_user: str) -> None:
         print("Docker уже установлен.")
         ensure_group_exists("docker")
         add_user_to_group(target_user, "docker")
+        configure_snap_docker_group("docker")
+        fix_docker_socket_group("docker")
         return
 
     if not ask_yes_no("Docker не найден. Установить snapd и docker через snap?"):
@@ -336,6 +414,8 @@ def ensure_docker_installed_interactive(target_user: str) -> None:
     install_docker_via_snap()
     ensure_group_exists("docker")
     add_user_to_group(target_user, "docker")
+    configure_snap_docker_group("docker")
+    fix_docker_socket_group("docker")
 
 
 def configure_git_identity_interactive(target_user: str) -> None:
@@ -348,7 +428,9 @@ def configure_git_identity_interactive(target_user: str) -> None:
     Returns:
         None
     """
-    if not ask_yes_no("Настроить глобальные git user.name и user.email?", default=False):
+    if not ask_yes_no(
+        "Настроить глобальные git user.name и user.email?", default=False
+    ):
         return
 
     git_name: str = input("Введите Git user.name: ").strip()
@@ -387,6 +469,7 @@ def run_as_user(
     env_overrides: Optional[dict[str, str]] = None,
     check: bool = True,
     capture_output: bool = False,
+    with_group: Optional[str] = None,
 ) -> subprocess.CompletedProcess[str]:
     """
     Выполняет команду от имени указанного пользователя через `sudo -u`.
@@ -407,14 +490,20 @@ def run_as_user(
         "HOME": user_info.pw_dir,
         "USER": username,
         "LOGNAME": username,
-        "PATH": os.environ.get("PATH", ""),
+        "PATH": _ensure_snap_in_path(os.environ.get("PATH", "")),
     }
 
     if env_overrides:
         env.update(env_overrides)
 
+    if with_group:
+        shell_cmd = " ".join(shlex.quote(c) for c in command)
+        full_command = ["sudo", "-u", username, "sg", with_group, "-c", shell_cmd]
+    else:
+        full_command = ["sudo", "-u", username, *command]
+
     return run_command(
-        ["sudo", "-u", username, *command],
+        full_command,
         cwd=cwd,
         env=env,
         check=check,
@@ -439,7 +528,9 @@ def normalize_github_https_url(repo_url: str, username: str, token: str) -> str:
     """
     prefix: str = "https://github.com/"
     if not repo_url.startswith(prefix):
-        raise ValueError("Для HTTPS-авторизации ожидается URL вида https://github.com/owner/repo.git")
+        raise ValueError(
+            "Для HTTPS-авторизации ожидается URL вида https://github.com/owner/repo.git"
+        )
 
     return repo_url.replace("https://", f"https://{username}:{token}@")
 
@@ -469,7 +560,17 @@ def ensure_ssh_key_for_user(target_user: str) -> Path:
     comment: str = f"{target_user}@{os.uname().nodename}"
     run_as_user(
         target_user,
-        ["ssh-keygen", "-t", "ed25519", "-C", comment, "-f", str(private_key), "-N", ""],
+        [
+            "ssh-keygen",
+            "-t",
+            "ed25519",
+            "-C",
+            comment,
+            "-f",
+            str(private_key),
+            "-N",
+            "",
+        ],
     )
     print(f"SSH-ключ создан: {public_key}")
     return public_key
@@ -494,7 +595,9 @@ def setup_github_auth_interactive(repo_url: str, target_user: str) -> str:
     if choice == "2":
         public_key = ensure_ssh_key_for_user(target_user)
         pubkey_text: str = public_key.read_text(encoding="utf-8").strip()
-        print("\nДобавьте этот публичный ключ в GitHub → Settings → SSH and GPG keys:\n")
+        print(
+            "\nДобавьте этот публичный ключ в GitHub → Settings → SSH and GPG keys:\n"
+        )
         print(pubkey_text)
         input("\nНажмите Enter после того, как добавите ключ в GitHub...")
 
@@ -509,8 +612,13 @@ def setup_github_auth_interactive(repo_url: str, target_user: str) -> str:
 
     authed_url: str = normalize_github_https_url(repo_url, github_login, github_token)
 
-    if ask_yes_no("Сохранить учётные данные Git в credential store для этого пользователя?", default=False):
-        run_as_user(target_user, ["git", "config", "--global", "credential.helper", "store"])
+    if ask_yes_no(
+        "Сохранить учётные данные Git в credential store для этого пользователя?",
+        default=False,
+    ):
+        run_as_user(
+            target_user, ["git", "config", "--global", "credential.helper", "store"]
+        )
 
     return authed_url
 
@@ -562,6 +670,13 @@ def clone_or_update_repo(
             target_user,
             ["git", "clone", "-b", branch, repo_url, str(dest)],
         )
+        clean_url = _strip_url_credentials(repo_url)
+        if clean_url != repo_url:
+            run_as_user(
+                target_user,
+                ["git", "remote", "set-url", "origin", clean_url],
+                cwd=dest,
+            )
         return
 
     run_as_user(target_user, ["git", "fetch", "--all"], cwd=dest)
@@ -588,6 +703,7 @@ def detect_compose_command(target_user: str) -> list[str]:
         ["docker", "compose", "version"],
         check=False,
         capture_output=True,
+        with_group="docker",
     )
     if result_plugin.returncode == 0:
         return ["docker", "compose"]
@@ -597,6 +713,7 @@ def detect_compose_command(target_user: str) -> list[str]:
         ["docker-compose", "version"],
         check=False,
         capture_output=True,
+        with_group="docker",
     )
     if result_legacy.returncode == 0:
         return ["docker-compose"]
@@ -624,16 +741,22 @@ def start_containers(repo_dir: Path, target_user: str) -> None:
     compose_yml: Path = repo_dir / "docker-compose.yml"
     compose_yaml: Path = repo_dir / "docker-compose.yaml"
 
-    if not compose_yml.exists() and not compose_yaml.exists():
+    if compose_yml.exists():
+        compose_file = compose_yml
+    elif compose_yaml.exists():
+        compose_file = compose_yaml
+    else:
         raise FileNotFoundError(
             f"В '{repo_dir}' не найден docker-compose.yml или docker-compose.yaml"
         )
 
     compose_cmd = detect_compose_command(target_user)
+
     run_as_user(
         target_user,
-        [*compose_cmd, "up", "-d", "--build"],
+        [*compose_cmd, "-f", str(compose_file), "up", "-d", "--build"],
         cwd=repo_dir,
+        with_group="docker",
     )
 
 
